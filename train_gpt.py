@@ -58,17 +58,22 @@ class Hyperparameters:
     train_seq_len = int(os.environ.get("TRAIN_SEQ_LEN", 1024))
     max_wallclock_seconds = float(os.environ.get("MAX_WALLCLOCK_SECONDS", 600.0))
     qk_gain_init = float(os.environ.get("QK_GAIN_INIT", 1.5))
+    mod_k = int(os.environ.get("MOD_K", max(1, train_seq_len // 8)))
 
     # Model shape.
     vocab_size = int(os.environ.get("VOCAB_SIZE", 1024))
-    num_layers = int(os.environ.get("NUM_LAYERS", 9))
+    num_layers = int(os.environ.get("NUM_LAYERS", 15))
     num_kv_heads = int(os.environ.get("NUM_KV_HEADS", 4))
     model_dim = int(os.environ.get("MODEL_DIM", 512))
+    latent_dim = int(os.environ.get("LATENT_DIM", 128))
     num_heads = int(os.environ.get("NUM_HEADS", 8))
     mlp_mult = int(os.environ.get("MLP_MULT", 2))
     tie_embeddings = bool(int(os.environ.get("TIE_EMBEDDINGS", "1")))
     rope_base = float(os.environ.get("ROPE_BASE", 10000.0))
     logit_softcap = float(os.environ.get("LOGIT_SOFTCAP", 30.0))
+    use_diff_attn = bool(int(os.environ.get("USE_DIFF_ATTN", "1")))
+    use_xsa = bool(int(os.environ.get("USE_XSA", "1")))
+    use_mod = bool(int(os.environ.get("USE_MOD", "1")))
 
     # Optimizer hyperparameters.
     embed_lr = float(os.environ.get("EMBED_LR", 0.6))
@@ -79,6 +84,11 @@ class Hyperparameters:
     scalar_lr = float(os.environ.get("SCALAR_LR", 0.04))
     muon_momentum = float(os.environ.get("MUON_MOMENTUM", 0.95))
     muon_backend_steps = int(os.environ.get("MUON_BACKEND_STEPS", 5))
+    muon_beta2 = float(os.environ.get("MUON_BETA2", 0.95))
+    muon_eps = float(os.environ.get("MUON_EPS", 1e-8))
+    muon_lr_scale = float(os.environ.get("MUON_LR_SCALE", 0.2))
+    muon_ortho_backend = os.environ.get("MUON_ORTHO_BACKEND", "polar_express").lower()
+    muon_use_nor = bool(int(os.environ.get("MUON_USE_NOR", "1")))
     muon_momentum_warmup_start = float(os.environ.get("MUON_MOMENTUM_WARMUP_START", 0.85))
     muon_momentum_warmup_steps = int(os.environ.get("MUON_MOMENTUM_WARMUP_STEPS", 500))
     beta1 = float(os.environ.get("BETA1", 0.9))
@@ -109,11 +119,70 @@ def zeropower_via_newtonschulz5(G: Tensor, steps: int = 10, eps: float = 1e-7) -
     return X.T if transposed else X
 
 
+POLAR_EXPRESS_COEFFS = (
+    (8.237312490495558, -23.157747414558205, 16.68056841144592),
+    (4.082441999064834, -2.893047735332586, 0.5252849256975647),
+    (3.926347992254655, -2.85474680347653, 0.531802242289499),
+    (3.2982187133085143, -2.424541981026706, 0.48632008358844075),
+    (2.297036943455258, -1.6366255812590327, 0.4002628455953635),
+    (1.8763805351440446, -1.234789657772233, 0.3589188750166889),
+    (1.8564423485588517, -1.2132449880877845, 0.35680034877976435),
+    (1.8564369760985797, -1.2132402974529466, 0.3568009133792987),
+    (1.8564311671856515, -1.2132289085779973, 0.35679533116132595),
+    (1.8749954775667725, -1.2499909551553612, 0.37499547758858837),
+)
+
+
+def orthogonalize_via_polar_express(G: Tensor, steps: int = 10, eps: float = 1e-7) -> Tensor:
+    # Polar Express uses a composition of odd quintic polynomials to approximate the polar factor.
+    X = G.bfloat16()
+    transposed = G.size(0) > G.size(1)
+    if transposed:
+        X = X.T
+    X /= X.norm() * 1.01 + eps
+    for i in range(steps):
+        a, b, c = POLAR_EXPRESS_COEFFS[min(i, len(POLAR_EXPRESS_COEFFS) - 1)]
+        A = X @ X.T
+        B = b * A + c * A @ A
+        X = a * X + B @ X
+    return X.T if transposed else X
+
+
+def orthogonalize_matrix(G: Tensor, backend: str, steps: int, eps: float) -> Tensor:
+    if backend == "polar_express":
+        return orthogonalize_via_polar_express(G, steps=steps, eps=eps)
+    if backend in {"newton_schulz5", "ns5"}:
+        return zeropower_via_newtonschulz5(G, steps=steps, eps=eps)
+    raise ValueError(f"Unknown MUON_ORTHO_BACKEND={backend!r}")
+
+
 class Muon(torch.optim.Optimizer):
-    def __init__(self, params, lr: float, momentum: float, backend_steps: int, nesterov: bool = True):
+    def __init__(
+        self,
+        params,
+        lr: float,
+        momentum: float,
+        backend_steps: int,
+        beta2: float,
+        eps: float,
+        lr_scale: float,
+        ortho_backend: str,
+        use_nor: bool,
+        nesterov: bool = True,
+    ):
         super().__init__(
             params,
-            dict(lr=lr, momentum=momentum, backend_steps=backend_steps, nesterov=nesterov),
+            dict(
+                lr=lr,
+                momentum=momentum,
+                backend_steps=backend_steps,
+                beta2=beta2,
+                eps=eps,
+                lr_scale=lr_scale,
+                ortho_backend=ortho_backend,
+                use_nor=use_nor,
+                nesterov=nesterov,
+            ),
         )
 
     @torch.no_grad()
@@ -134,6 +203,11 @@ class Muon(torch.optim.Optimizer):
             lr = group["lr"]
             momentum = group["momentum"]
             backend_steps = group["backend_steps"]
+            beta2 = group["beta2"]
+            eps = group["eps"]
+            lr_scale = group["lr_scale"]
+            ortho_backend = group["ortho_backend"]
+            use_nor = group["use_nor"]
             nesterov = group["nesterov"]
 
             total_params = sum(int(p.numel()) for p in params)
@@ -150,9 +224,17 @@ class Muon(torch.optim.Optimizer):
                     buf.mul_(momentum).add_(g)
                     if nesterov:
                         g = g.add(buf, alpha=momentum)
-                    g = zeropower_via_newtonschulz5(g, steps=backend_steps)
-                    # Scale correction from Muon reference implementations.
-                    g *= max(1, g.size(0) / g.size(1)) ** 0.5
+                    g = orthogonalize_matrix(g, backend=ortho_backend, steps=backend_steps, eps=eps)
+                    if use_nor:
+                        if "row_second_moment" not in state:
+                            state["row_second_moment"] = torch.zeros((g.size(0),), device=g.device, dtype=torch.float32)
+                        row_second_moment = state["row_second_moment"]
+                        row_second_moment.mul_(beta2).add_(g.float().square().mean(dim=1), alpha=1.0 - beta2)
+                        g = g / row_second_moment.sqrt().add(eps)[:, None].to(dtype=g.dtype)
+                        g *= lr_scale * math.sqrt(g.numel()) / (g.float().norm() + eps)
+                    else:
+                        # Scale correction from the Muon reference implementations.
+                        g *= max(1, g.size(0) / g.size(1)) ** 0.5
                     updates_flat[curr : curr + p.numel()] = g.reshape(-1)
                 curr += p.numel()
 
@@ -531,7 +613,13 @@ class Rotary(nn.Module):
         self._cos_cached: Tensor | None = None
         self._sin_cached: Tensor | None = None
 
-    def forward(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> tuple[Tensor, Tensor]:
+    def forward(
+        self,
+        seq_len: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        position_ids: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
         if (
             self._cos_cached is None
             or self._sin_cached is None
@@ -543,13 +631,25 @@ class Rotary(nn.Module):
             self._cos_cached = freqs.cos()[None, None, :, :]
             self._sin_cached = freqs.sin()[None, None, :, :]
             self._seq_len_cached = seq_len
-        return self._cos_cached.to(dtype=dtype), self._sin_cached.to(dtype=dtype)
+        if position_ids is None:
+            return self._cos_cached.to(dtype=dtype), self._sin_cached.to(dtype=dtype)
+        bsz, routed_len = position_ids.shape
+        head_dim_half = self._cos_cached.size(-1)
+        gather_idx = position_ids[:, None, :, None].expand(bsz, 1, routed_len, head_dim_half)
+        cos = torch.gather(self._cos_cached.expand(bsz, -1, -1, -1), 2, gather_idx)
+        sin = torch.gather(self._sin_cached.expand(bsz, -1, -1, -1), 2, gather_idx)
+        return cos.to(dtype=dtype), sin.to(dtype=dtype)
 
 
 def apply_rotary_emb(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
     half = x.size(-1) // 2
     x1, x2 = x[..., :half], x[..., half:]
     return torch.cat((x1 * cos + x2 * sin, x1 * (-sin) + x2 * cos), dim=-1)
+
+
+def diff_lambda_init(layer_idx: int) -> float:
+    # Differential Transformer uses a deeper-layer-biased lambda initialization schedule.
+    return 0.8 - 0.6 * math.exp(-0.3 * (layer_idx - 1))
 
 
 class CausalSelfAttention(nn.Module):
@@ -560,56 +660,130 @@ class CausalSelfAttention(nn.Module):
         num_kv_heads: int,
         rope_base: float,
         qk_gain_init: float,
+        use_xsa: bool,
+        use_diff_attn: bool,
+        layer_idx: int,
     ):
         super().__init__()
         if dim % num_heads != 0:
             raise ValueError("model_dim must be divisible by num_heads")
         if num_heads % num_kv_heads != 0:
             raise ValueError("num_heads must be divisible by num_kv_heads")
-        self.num_heads = num_heads
-        self.num_kv_heads = num_kv_heads
+        if use_diff_attn and (num_heads % 2 != 0 or num_kv_heads % 2 != 0):
+            raise ValueError("Differential attention requires even num_heads and num_kv_heads")
+        self.use_xsa = use_xsa
+        self.use_diff_attn = use_diff_attn
         self.head_dim = dim // num_heads
         if self.head_dim % 2 != 0:
             raise ValueError("head_dim must be even for RoPE")
-        kv_dim = self.num_kv_heads * self.head_dim
+        # DIFF attention folds each pair of standard heads into one wider head so the output width stays fixed.
+        self.num_heads = num_heads // 2 if use_diff_attn else num_heads
+        self.num_kv_heads = num_kv_heads // 2 if use_diff_attn else num_kv_heads
+        self.value_head_dim = self.head_dim * (2 if use_diff_attn else 1)
+        kv_dim = self.num_kv_heads * self.value_head_dim
         self.c_q = CastedLinear(dim, dim, bias=False)
         self.c_k = CastedLinear(dim, kv_dim, bias=False)
         self.c_v = CastedLinear(dim, kv_dim, bias=False)
         self.proj = CastedLinear(dim, dim, bias=False)
         self.proj._zero_init = True
-        self.q_gain = nn.Parameter(torch.full((num_heads,), qk_gain_init, dtype=torch.float32))
+        self.q_gain = nn.Parameter(torch.full((self.num_heads,), qk_gain_init, dtype=torch.float32))
         self.rotary = Rotary(self.head_dim, base=rope_base)
+        self.lambda_init = diff_lambda_init(layer_idx) if use_diff_attn else 0.0
+        if use_diff_attn:
+            self.lambda_q1 = nn.Parameter(torch.zeros(self.head_dim, dtype=torch.float32))
+            self.lambda_k1 = nn.Parameter(torch.zeros(self.head_dim, dtype=torch.float32))
+            self.lambda_q2 = nn.Parameter(torch.zeros(self.head_dim, dtype=torch.float32))
+            self.lambda_k2 = nn.Parameter(torch.zeros(self.head_dim, dtype=torch.float32))
 
-    def forward(self, x: Tensor) -> Tensor:
-        bsz, seqlen, dim = x.shape
-        q = self.c_q(x).reshape(bsz, seqlen, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.c_k(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        v = self.c_v(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        q = F.rms_norm(q, (q.size(-1),))
-        k = F.rms_norm(k, (k.size(-1),))
-        cos, sin = self.rotary(seqlen, x.device, q.dtype)
-        q = apply_rotary_emb(q, cos, sin)
-        k = apply_rotary_emb(k, cos, sin)
-        q = q * self.q_gain.to(dtype=q.dtype)[None, :, None, None]
-        y = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=None,
-            is_causal=True,
-            enable_gqa=(self.num_kv_heads != self.num_heads),
+    def _apply_xsa(self, y: Tensor, v: Tensor) -> Tensor:
+        if not self.use_xsa:
+            return y
+        v_self = (
+            v.repeat_interleave(self.num_heads // self.num_kv_heads, dim=1)
+            if self.num_kv_heads != self.num_heads
+            else v
         )
+        v_self = F.normalize(v_self.float(), dim=-1).to(dtype=y.dtype)
+        return y - (y * v_self).sum(dim=-1, keepdim=True) * v_self
+
+    def _diff_lambda(self, dtype: torch.dtype) -> Tensor:
+        lambda_value = (
+            torch.exp((self.lambda_q1 * self.lambda_k1).sum())
+            - torch.exp((self.lambda_q2 * self.lambda_k2).sum())
+            + self.lambda_init
+        )
+        return lambda_value.to(dtype=dtype)
+
+    def forward(self, x: Tensor, position_ids: Tensor | None = None, rope_seq_len: int | None = None) -> Tensor:
+        bsz, seqlen, dim = x.shape
+        rope_len = seqlen if rope_seq_len is None else rope_seq_len
+        if not self.use_diff_attn:
+            q = self.c_q(x).reshape(bsz, seqlen, self.num_heads, self.head_dim).transpose(1, 2)
+            k = self.c_k(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            v = self.c_v(x).reshape(bsz, seqlen, self.num_kv_heads, self.value_head_dim).transpose(1, 2)
+            q = F.rms_norm(q, (q.size(-1),))
+            k = F.rms_norm(k, (k.size(-1),))
+            cos, sin = self.rotary(rope_len, x.device, q.dtype, position_ids=position_ids)
+            q = apply_rotary_emb(q, cos, sin)
+            k = apply_rotary_emb(k, cos, sin)
+            q = q * self.q_gain.to(dtype=q.dtype)[None, :, None, None]
+            y = F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=None,
+                is_causal=True,
+                enable_gqa=(self.num_kv_heads != self.num_heads),
+            )
+            y = self._apply_xsa(y, v)
+        else:
+            q = self.c_q(x).reshape(bsz, seqlen, self.num_heads, self.value_head_dim).transpose(1, 2)
+            k = self.c_k(x).reshape(bsz, seqlen, self.num_kv_heads, self.value_head_dim).transpose(1, 2)
+            v = self.c_v(x).reshape(bsz, seqlen, self.num_kv_heads, self.value_head_dim).transpose(1, 2)
+            q1, q2 = q.chunk(2, dim=-1)
+            k1, k2 = k.chunk(2, dim=-1)
+            q1 = F.rms_norm(q1, (q1.size(-1),))
+            q2 = F.rms_norm(q2, (q2.size(-1),))
+            k1 = F.rms_norm(k1, (k1.size(-1),))
+            k2 = F.rms_norm(k2, (k2.size(-1),))
+            cos, sin = self.rotary(rope_len, x.device, q1.dtype, position_ids=position_ids)
+            q1 = apply_rotary_emb(q1, cos, sin)
+            q2 = apply_rotary_emb(q2, cos, sin)
+            k1 = apply_rotary_emb(k1, cos, sin)
+            k2 = apply_rotary_emb(k2, cos, sin)
+            q_gain = self.q_gain.to(dtype=q1.dtype)[None, :, None, None]
+            q1 = q1 * q_gain
+            q2 = q2 * q_gain
+            # Two SDPA calls implement softmax(Q1K1^T)V - lambda * softmax(Q2K2^T)V.
+            y = F.scaled_dot_product_attention(
+                q1,
+                k1,
+                v,
+                attn_mask=None,
+                is_causal=True,
+                enable_gqa=(self.num_kv_heads != self.num_heads),
+            ) - self._diff_lambda(q1.dtype) * F.scaled_dot_product_attention(
+                q2,
+                k2,
+                v,
+                attn_mask=None,
+                is_causal=True,
+                enable_gqa=(self.num_kv_heads != self.num_heads),
+            )
+            y = self._apply_xsa(y, v)
+            y = F.layer_norm(y.float(), (y.size(-1),)).to(dtype=v.dtype)
+            y = y * (1.0 - self.lambda_init)
         y = y.transpose(1, 2).contiguous().reshape(bsz, seqlen, dim)
         return self.proj(y)
 
 
 class MLP(nn.Module):
     # relu^2 MLP from the original modded-nanogpt setup
-    def __init__(self, dim: int, mlp_mult: int):
+    def __init__(self, input_dim: int, mlp_mult: int):
         super().__init__()
-        hidden = mlp_mult * dim
-        self.fc = CastedLinear(dim, hidden, bias=False)
-        self.proj = CastedLinear(hidden, dim, bias=False)
+        hidden = mlp_mult * input_dim
+        self.fc = CastedLinear(input_dim, hidden, bias=False)
+        self.proj = CastedLinear(hidden, input_dim, bias=False)
         self.proj._zero_init = True
 
     def forward(self, x: Tensor) -> Tensor:
@@ -621,29 +795,79 @@ class Block(nn.Module):
     def __init__(
         self,
         dim: int,
+        latent_dim: int,
+        layer_idx: int,
         num_heads: int,
         num_kv_heads: int,
         mlp_mult: int,
         rope_base: float,
         qk_gain_init: float,
+        use_diff_attn: bool,
+        use_xsa: bool,
+        use_mod: bool,
+        mod_k: int,
     ):
         super().__init__()
+        if use_mod and mod_k <= 0:
+            raise ValueError(f"mod_k must be positive when use_mod=True, got {mod_k}")
+        self.use_mod = use_mod
+        self.mod_k = mod_k
         self.attn_norm = RMSNorm()
         self.mlp_norm = RMSNorm()
-        self.attn = CausalSelfAttention(dim, num_heads, num_kv_heads, rope_base, qk_gain_init)
-        self.mlp = MLP(dim, mlp_mult)
-        self.attn_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
-        self.mlp_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
+        self.latent_up_norm = RMSNorm()
+        self.latent_down_norm = RMSNorm()
+        self.latent_down_proj = CastedLinear(dim, latent_dim, bias=False)
+        self.latent_up_proj = CastedLinear(latent_dim, dim, bias=False)
+        self.attn = CausalSelfAttention(
+            latent_dim,
+            num_heads,
+            num_kv_heads,
+            rope_base,
+            qk_gain_init,
+            use_xsa,
+            use_diff_attn,
+            layer_idx,
+        )
+        self.mlp = MLP(latent_dim, mlp_mult)
+        self.attn_scale = nn.Parameter(torch.ones(latent_dim, dtype=torch.float32))
+        self.mlp_scale = nn.Parameter(torch.ones(latent_dim, dtype=torch.float32))
         self.resid_mix = nn.Parameter(torch.stack((torch.ones(dim), torch.zeros(dim))).float())
+        self.router = CastedLinear(dim, 1, bias=False) if use_mod else None
 
-    def forward(self, x: Tensor, x0: Tensor) -> Tensor:
+    def _compute_block_delta(self, x: Tensor, position_ids: Tensor | None = None, rope_seq_len: int | None = None) -> Tensor:
+        latent_x = self.latent_down_proj(self.latent_down_norm(x))
+        latent_x = self.attn(self.attn_norm(latent_x), position_ids=position_ids, rope_seq_len=rope_seq_len)
+        latent_x = latent_x + self.attn_scale.to(dtype=latent_x.dtype)[None, None, :] * latent_x
+        latent_x = latent_x + self.mlp_scale.to(dtype=latent_x.dtype)[None, None, :] * self.mlp(self.mlp_norm(latent_x))
+        return self.latent_up_proj(self.latent_up_norm(latent_x))
+
+    def forward(self, x: Tensor, x0: Tensor, position_ids: Tensor) -> Tensor:
         mix = self.resid_mix.to(dtype=x.dtype)
-        x = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
-        attn_out = self.attn(self.attn_norm(x))
-        x = x + self.attn_scale.to(dtype=x.dtype)[None, None, :] * attn_out
-        x = x + self.mlp_scale.to(dtype=x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x))
-        return x
+        block_input = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
+        if not self.use_mod:
+            return block_input + self._compute_block_delta(block_input)
 
+        if self.router is None:
+            raise RuntimeError("router is required when use_mod=True")
+        bsz, seqlen, dim = block_input.shape
+        k = min(self.mod_k, seqlen)
+        router_logits = self.router(block_input).float()
+        if k == seqlen:
+            block_delta = self._compute_block_delta(block_input)
+            return block_input + router_logits.to(dtype=block_delta.dtype) * block_delta
+
+        router_scores = router_logits.squeeze(-1)
+        topk_idx = torch.topk(router_scores, k=k, dim=1, largest=True, sorted=False).indices
+        # Restore original token order so causal masking and RoPE both use sequence order, not score order.
+        topk_idx = torch.sort(topk_idx, dim=1).values
+        gather_idx = topk_idx[:, :, None].expand(bsz, k, dim)
+        mod_x = torch.gather(block_input, 1, gather_idx)
+        mod_position_ids = torch.gather(position_ids, 1, topk_idx)
+        mod_delta = self._compute_block_delta(mod_x, position_ids=mod_position_ids, rope_seq_len=seqlen)
+        router_weights = torch.gather(router_scores, 1, topk_idx).to(dtype=mod_delta.dtype)[:, :, None]
+        out = block_input.clone()
+        out.scatter_add_(1, gather_idx, router_weights * mod_delta)
+        return out
 
 class GPT(nn.Module):
     def __init__(
@@ -659,6 +883,11 @@ class GPT(nn.Module):
         logit_softcap: float,
         rope_base: float,
         qk_gain_init: float,
+        latent_dim: int,
+        use_diff_attn: bool,
+        use_xsa: bool,
+        use_mod: bool,
+        mod_k: int,
     ):
         super().__init__()
         if logit_softcap <= 0.0:
@@ -675,11 +904,17 @@ class GPT(nn.Module):
             [
                 Block(
                     model_dim,
+                    latent_dim,
+                    i + 1,
                     num_heads,
                     num_kv_heads,
                     mlp_mult,
                     rope_base,
                     qk_gain_init,
+                    use_diff_attn,
+                    use_xsa,
+                    use_mod and (i % 3 != 2),
+                    mod_k,
                 )
                 for i in range(num_layers)
             ]
@@ -701,16 +936,18 @@ class GPT(nn.Module):
         x = self.tok_emb(input_ids)
         x = F.rms_norm(x, (x.size(-1),))
         x0 = x
+        position_ids = torch.arange(input_ids.size(1), device=input_ids.device, dtype=torch.int64)[None, :]
+        position_ids = position_ids.expand(input_ids.size(0), -1)
         skips: list[Tensor] = []
 
         # First half stores skips; second half reuses them in reverse order.
         for i in range(self.num_encoder_layers):
-            x = self.blocks[i](x, x0)
+            x = self.blocks[i](x, x0, position_ids)
             skips.append(x)
         for i in range(self.num_decoder_layers):
             if skips:
                 x = x + self.skip_weights[i].to(dtype=x.dtype)[None, None, :] * skips.pop()
-            x = self.blocks[self.num_encoder_layers + i](x, x0)
+            x = self.blocks[self.num_encoder_layers + i](x, x0, position_ids)
 
         x = self.final_norm(x).reshape(-1, x.size(-1))
         targets = target_ids.reshape(-1)
@@ -729,11 +966,12 @@ class GPT(nn.Module):
 # -----------------------------
 
 def main() -> None:
-    global zeropower_via_newtonschulz5
+    global zeropower_via_newtonschulz5, orthogonalize_via_polar_express
 
     code = Path(__file__).read_text(encoding="utf-8")
     args = Hyperparameters()
     zeropower_via_newtonschulz5 = torch.compile(zeropower_via_newtonschulz5)
+    orthogonalize_via_polar_express = torch.compile(orthogonalize_via_polar_express)
 
     # -----------------------------
     # DISTRIBUTED + CUDA SETUP
@@ -823,6 +1061,15 @@ def main() -> None:
     # MODEL + OPTIMIZER SETUP
     # -----------------------------
 
+    if args.use_mod and args.mod_k > args.train_seq_len:
+        raise ValueError(f"MOD_K={args.mod_k} must be <= TRAIN_SEQ_LEN={args.train_seq_len}")
+    if args.use_diff_attn and (args.num_heads % 2 != 0 or args.num_kv_heads % 2 != 0):
+        raise ValueError(
+            f"USE_DIFF_ATTN requires even NUM_HEADS and NUM_KV_HEADS, got {args.num_heads} and {args.num_kv_heads}"
+        )
+    if args.muon_ortho_backend not in {"polar_express", "newton_schulz5", "ns5"}:
+        raise ValueError(f"Unknown MUON_ORTHO_BACKEND={args.muon_ortho_backend!r}")
+
     base_model = GPT(
         vocab_size=args.vocab_size,
         num_layers=args.num_layers,
@@ -835,6 +1082,11 @@ def main() -> None:
         logit_softcap=args.logit_softcap,
         rope_base=args.rope_base,
         qk_gain_init=args.qk_gain_init,
+        latent_dim=args.latent_dim,
+        use_diff_attn=args.use_diff_attn,
+        use_xsa=args.use_xsa,
+        use_mod=args.use_mod,
+        mod_k=args.mod_k,
     ).to(device).bfloat16()
     for module in base_model.modules():
         if isinstance(module, CastedLinear):
@@ -873,6 +1125,11 @@ def main() -> None:
         lr=args.matrix_lr,
         momentum=args.muon_momentum,
         backend_steps=args.muon_backend_steps,
+        beta2=args.muon_beta2,
+        eps=args.muon_eps,
+        lr_scale=args.muon_lr_scale,
+        ortho_backend=args.muon_ortho_backend,
+        use_nor=args.muon_use_nor,
     )
     for group in optimizer_muon.param_groups:
         group["base_lr"] = args.matrix_lr
@@ -893,14 +1150,30 @@ def main() -> None:
         optimizers.insert(1, optimizer_head)
 
     n_params = sum(p.numel() for p in base_model.parameters())
+    num_mod_layers = sum(1 for block in base_model.blocks if block.use_mod)
+    effective_heads = args.num_heads // 2 if args.use_diff_attn else args.num_heads
+    effective_kv_heads = args.num_kv_heads // 2 if args.use_diff_attn else args.num_kv_heads
     log0(f"model_params:{n_params}")
     log0(f"world_size:{world_size} grad_accum_steps:{grad_accum_steps}")
     log0("sdp_backends:cudnn=False flash=True mem_efficient=False math=False")
-    log0(f"attention_mode:gqa num_heads:{args.num_heads} num_kv_heads:{args.num_kv_heads}")
+    log0(
+        f"attention_core:{'diff' if args.use_diff_attn else 'softmax'} "
+        f"attention_exclusivity:{'xsa' if args.use_xsa else 'none'} "
+        f"num_heads:{args.num_heads} num_kv_heads:{args.num_kv_heads} "
+        f"effective_heads:{effective_heads} effective_kv_heads:{effective_kv_heads} latent_dim:{args.latent_dim}"
+    )
+    log0(
+        f"depth_routing:{'mod' if args.use_mod else 'full'} "
+        f"mod_k:{args.mod_k} mod_pattern:mod,mod,full mod_layers:{num_mod_layers}/{len(base_model.blocks)}"
+    )
     log0(
         f"tie_embeddings:{args.tie_embeddings} embed_lr:{token_lr} "
         f"head_lr:{args.head_lr if base_model.lm_head is not None else 0.0} "
         f"matrix_lr:{args.matrix_lr} scalar_lr:{args.scalar_lr}"
+    )
+    log0(
+        f"muon:backend:{args.muon_ortho_backend} steps:{args.muon_backend_steps} "
+        f"use_nor:{args.muon_use_nor} beta2:{args.muon_beta2} eps:{args.muon_eps} lr_scale:{args.muon_lr_scale}"
     )
     log0(
         f"train_batch_tokens:{args.train_batch_tokens} train_seq_len:{args.train_seq_len} "
