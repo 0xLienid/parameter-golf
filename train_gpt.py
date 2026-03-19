@@ -659,7 +659,6 @@ class Unembedding(nn.Module):
         self.proj = CastedLinear(dim, dim, bias=False)
 
     def forward(self, lm_head: Tensor, x0: Tensor) -> Tensor:
-        bsz = x0.size(0)
         q = self.c_q(lm_head)  # [vocab_size, dim]
         k = self.c_k(x0)  # [bsz, seqlen, dim]
         v = self.c_v(x0)  # [bsz, seqlen, dim]
@@ -667,13 +666,12 @@ class Unembedding(nn.Module):
         q = F.rms_norm(q, (q.size(-1),))
         k = F.rms_norm(k, (k.size(-1),))
 
-        y = F.scaled_dot_product_attention(
-            q.unsqueeze(0).expand(bsz, -1, -1).unsqueeze(1),
-            k.unsqueeze(1),
-            v.unsqueeze(1),
-            attn_mask=None,
-            is_causal=False,
-        ).squeeze(1)
+        # Use an explicit attention path here instead of SDPA. This projection has a
+        # single large head (head_dim=model_dim), and torch.compile can fail SDPA
+        # backend selection for that shape under fake-tensor tracing.
+        attn_scores = torch.matmul(q.unsqueeze(0), k.transpose(1, 2)) * (q.size(-1) ** -0.5)
+        attn = F.softmax(attn_scores, dim=-1, dtype=torch.float32).to(v.dtype)
+        y = torch.matmul(attn, v)
         return self.proj(y).transpose(1, 2).contiguous()  # [bsz, dim, vocab_size]
 
 
