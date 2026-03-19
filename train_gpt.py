@@ -645,6 +645,38 @@ class Block(nn.Module):
         return x
 
 
+class Unembedding(nn.Module):
+    def __init__(self, dim: int):
+        """
+        Unembed maps the base LM head embeddings into one sequence-aware projection per
+        batch element so the final weight layout is [bsz, dim, vocab_size].
+        """
+        super().__init__()
+
+        self.c_q = CastedLinear(dim, dim, bias=False)
+        self.c_k = CastedLinear(dim, dim, bias=False)
+        self.c_v = CastedLinear(dim, dim, bias=False)
+        self.proj = CastedLinear(dim, dim, bias=False)
+
+    def forward(self, lm_head: Tensor, x0: Tensor) -> Tensor:
+        bsz = x0.size(0)
+        q = self.c_q(lm_head)  # [vocab_size, dim]
+        k = self.c_k(x0)  # [bsz, seqlen, dim]
+        v = self.c_v(x0)  # [bsz, seqlen, dim]
+
+        q = F.rms_norm(q, (q.size(-1),))
+        k = F.rms_norm(k, (k.size(-1),))
+
+        y = F.scaled_dot_product_attention(
+            q.unsqueeze(0).expand(bsz, -1, -1).unsqueeze(1),
+            k.unsqueeze(1),
+            v.unsqueeze(1),
+            attn_mask=None,
+            is_causal=False,
+        ).squeeze(1)
+        return self.proj(y).transpose(1, 2).contiguous()  # [bsz, dim, vocab_size]
+
+
 class GPT(nn.Module):
     def __init__(
         self,
@@ -685,6 +717,7 @@ class GPT(nn.Module):
             ]
         )
         self.final_norm = RMSNorm()
+        self.unembedding = Unembedding(model_dim)
         self.lm_head = None if tie_embeddings else CastedLinear(model_dim, vocab_size, bias=False)
         if self.lm_head is not None:
             self.lm_head._zero_init = True
@@ -712,16 +745,17 @@ class GPT(nn.Module):
                 x = x + self.skip_weights[i].to(dtype=x.dtype)[None, None, :] * skips.pop()
             x = self.blocks[self.num_encoder_layers + i](x, x0)
 
-        x = self.final_norm(x).reshape(-1, x.size(-1))
+        x = self.final_norm(x)
         targets = target_ids.reshape(-1)
         if self.tie_embeddings:
-            logits_proj = F.linear(x, self.tok_emb.weight)
+            lm_head_weights = self.unembedding(self.tok_emb.weight, x0)
         else:
             if self.lm_head is None:
                 raise RuntimeError("lm_head is required when tie_embeddings=False")
-            logits_proj = self.lm_head(x)
+            lm_head_weights = self.unembedding(self.lm_head.weight, x0)
+        logits_proj = torch.matmul(x, lm_head_weights)
         logits = self.logit_softcap * torch.tanh(logits_proj / self.logit_softcap)
-        return F.cross_entropy(logits.float(), targets, reduction="mean")
+        return F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), targets, reduction="mean")
 
 
 # -----------------------------
