@@ -18,6 +18,7 @@ import time
 import uuid
 import zlib
 from pathlib import Path
+from itertools import repeat
 
 import numpy as np
 import sentencepiece as spm
@@ -79,6 +80,8 @@ class Hyperparameters:
     scalar_lr = float(os.environ.get("SCALAR_LR", 0.04))
     muon_momentum = float(os.environ.get("MUON_MOMENTUM", 0.95))
     muon_backend_steps = int(os.environ.get("MUON_BACKEND_STEPS", 5))
+    muon_beta2 = float(os.environ.get("MUON_BETA2", 0.95))
+    muon_eps = float(os.environ.get("MUON_EPS", 1e-8))
     muon_momentum_warmup_start = float(os.environ.get("MUON_MOMENTUM_WARMUP_START", 0.85))
     muon_momentum_warmup_steps = int(os.environ.get("MUON_MOMENTUM_WARMUP_STEPS", 500))
     beta1 = float(os.environ.get("BETA1", 0.9))
@@ -93,27 +96,57 @@ class Hyperparameters:
 # As borrowed from modded-nanogpt
 # Background on Muon: https://kellerjordan.github.io/posts/muon/
 
-def zeropower_via_newtonschulz5(G: Tensor, steps: int = 10, eps: float = 1e-7) -> Tensor:
-    # Orthogonalize a 2D update matrix with a fast Newton-Schulz iteration.
-    # Muon uses this to normalize matrix-shaped gradients before applying them.
-    a, b, c = (3.4445, -4.7750, 2.0315)
+POLAR_EXPRESS_COEFFS = (
+    (8.237312490495558, -23.157747414558205, 16.68056841144592),
+    (4.082441999064834, -2.893047735332586, 0.5252849256975647),
+    (3.926347992254655, -2.85474680347653, 0.531802242289499),
+    (3.2982187133085143, -2.424541981026706, 0.48632008358844075),
+    (2.297036943455258, -1.6366255812590327, 0.4002628455953635),
+    (1.8763805351440446, -1.234789657772233, 0.3589188750166889),
+    (1.8564423485588517, -1.2132449880877845, 0.35680034877976435),
+    (1.8564369760985797, -1.2132402974529466, 0.3568009133792987),
+    (1.8564311671856515, -1.2132289085779973, 0.35679533116132595),
+    (1.8749954775667725, -1.2499909551553612, 0.37499547758858837),
+)
+
+
+def orthogonalize_via_polar_express(G: Tensor, steps: int = 10, eps: float = 1e-7) -> Tensor:
     X = G.bfloat16()
-    X /= X.norm() + eps
-    transposed = G.size(0) > G.size(1)
-    if transposed:
-        X = X.T
-    for _ in range(steps):
-        A = X @ X.T
+    if G.size(-2) > G.size(-1): X = X.mT
+    X /= X.norm(dim=(-2, -1), keepdim=True) * 1.01 + eps 
+
+    hs = POLAR_EXPRESS_COEFFS[:steps] + list(repeat(POLAR_EXPRESS_COEFFS[-1], steps - len(POLAR_EXPRESS_COEFFS)))
+
+    for a, b, c in hs:
+        A = X @ X.mT
         B = b * A + c * A @ A
         X = a * X + B @ X
-    return X.T if transposed else X
+
+    if G.size(-2) > G.size(-1): X = X.mT
+    return X
 
 
 class Muon(torch.optim.Optimizer):
-    def __init__(self, params, lr: float, momentum: float, backend_steps: int, nesterov: bool = True):
+    def __init__(
+        self,
+        params,
+        lr: float,
+        momentum: float,
+        backend_steps: int,
+        beta2: float,
+        eps: float,
+        nesterov: bool = True
+    ):
         super().__init__(
             params,
-            dict(lr=lr, momentum=momentum, backend_steps=backend_steps, nesterov=nesterov),
+            dict(
+                lr=lr,
+                momentum=momentum,
+                backend_steps=backend_steps,
+                beta2=beta2,
+                eps=eps,
+                nesterov=nesterov,
+            ),
         )
 
     @torch.no_grad()
@@ -134,6 +167,8 @@ class Muon(torch.optim.Optimizer):
             lr = group["lr"]
             momentum = group["momentum"]
             backend_steps = group["backend_steps"]
+            beta2 = group["beta2"]
+            eps = group["eps"]
             nesterov = group["nesterov"]
 
             total_params = sum(int(p.numel()) for p in params)
@@ -150,9 +185,23 @@ class Muon(torch.optim.Optimizer):
                     buf.mul_(momentum).add_(g)
                     if nesterov:
                         g = g.add(buf, alpha=momentum)
-                    g = zeropower_via_newtonschulz5(g, steps=backend_steps)
-                    # Scale correction from Muon reference implementations.
-                    g *= max(1, g.size(0) / g.size(1)) ** 0.5
+                    g = orthogonalize_via_polar_express(g, steps=backend_steps)
+
+                    if "row_second_moment" not in state:
+                        state["row_second_moment"] = torch.zeros((g.size(0),), device=g.device, dtype=torch.float32)
+                    row_second_moment = state["row_second_moment"]
+
+                    vnorm = g.norm(dim=(-2, -1), keepdim=True)
+                    v_mean = g.float().square().mean(dim=-1)
+
+                    row_second_moment.mul_(beta2).add_(v_mean, alpha=1.0 - beta2)
+                    step_size = row_second_moment.sqrt().add(eps)[:, None]
+                    g = g / step_size.to(dtype=g.dtype)
+
+                    vnorm_new = g.norm(dim=(-2, -1), keepdim=True)
+                    g = g * (vnorm / vnorm_new.add(eps))
+                    g *= max(1, g.size(-2) / g.size(-1))**0.5
+
                     updates_flat[curr : curr + p.numel()] = g.reshape(-1)
                 curr += p.numel()
 
@@ -729,11 +778,11 @@ class GPT(nn.Module):
 # -----------------------------
 
 def main() -> None:
-    global zeropower_via_newtonschulz5
+    global orthogonalize_via_polar_express
 
     code = Path(__file__).read_text(encoding="utf-8")
     args = Hyperparameters()
-    zeropower_via_newtonschulz5 = torch.compile(zeropower_via_newtonschulz5)
+    orthogonalize_via_polar_express = torch.compile(orthogonalize_via_polar_express)
 
     # -----------------------------
     # DISTRIBUTED + CUDA SETUP
@@ -873,6 +922,8 @@ def main() -> None:
         lr=args.matrix_lr,
         momentum=args.muon_momentum,
         backend_steps=args.muon_backend_steps,
+        beta2=args.muon_beta2,
+        eps=args.muon_eps,
     )
     for group in optimizer_muon.param_groups:
         group["base_lr"] = args.matrix_lr
